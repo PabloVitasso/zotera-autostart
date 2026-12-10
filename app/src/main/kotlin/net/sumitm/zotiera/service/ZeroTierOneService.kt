@@ -105,7 +105,7 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
     private val serialScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     /** JNI 回调必须同步返回，真正的处理丢进队列，保证与命令处理的先后顺序。 */
-    private val configUpdates = Channel<ConfigUpdate>(MAX_PENDING_CONFIG_UPDATES)
+    private val configUpdates = Channel<ConfigUpdate>(Channel.UNLIMITED)
 
     private data class ConfigUpdate(
         val networkId: Long,
@@ -581,9 +581,9 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         operation: VirtualNetworkConfigOperation,
         config: VirtualNetworkConfig,
     ): Int {
-        if (!ownership.isStopping && configUpdates.trySend(ConfigUpdate(networkId, operation, config)).isFailure) {
-            stopZeroTier("Network configuration queue full")
-        }
+        if (ownership.isStopping) return 0
+        // A send can fail only if teardown canceled the channel after the check.
+        configUpdates.trySend(ConfigUpdate(networkId, operation, config))
         return 0
     }
 
@@ -909,7 +909,6 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         const val TAG = "ZT1_Service"
         const val ZT_NOTIFICATION_TAG = 5919812
         // Do not drop a config update and keep a tunnel with stale routes.
-        const val MAX_PENDING_CONFIG_UPDATES = 128
         val DISALLOWED_APPS = arrayOf("com.android.vending")
     }
 }

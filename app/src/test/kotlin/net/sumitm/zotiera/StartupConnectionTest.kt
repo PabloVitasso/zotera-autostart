@@ -65,7 +65,7 @@ class StartupConnectionTest {
     }
 
     @Test
-    fun waitingAllowsStopButDoesNotEnableLiveMembershipCommands() {
+    fun waitingCountsAsRequestedButNotRunning() {
         val state = NodeUiState(tunnelPhase = TunnelPhase.WAITING_FOR_NETWORK)
         assertTrue(state.tunnelRequested)
         assertFalse(state.tunnelRunning)

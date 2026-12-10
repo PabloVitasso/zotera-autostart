@@ -53,6 +53,10 @@ object NetworkInfoUtils {
                 trySend(Unit)
             }
 
+            override fun onBlockedStatusChanged(network: android.net.Network, blocked: Boolean) {
+                trySend(Unit)
+            }
+
             override fun onLost(network: android.net.Network) {
                 trySend(Unit)
             }
