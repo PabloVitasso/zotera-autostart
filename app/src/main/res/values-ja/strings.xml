@@ -53,6 +53,13 @@
     <string name="use_cell_data_summary">モバイルデータでの ZeroTier の動作を許可</string>
     <string name="disable_ipv6_summary">ネットワークから届く IPv6 アドレスとルートを無視</string>
     <string name="start_on_boot_summary">再起動後に再接続</string>
+    <string name="open_android_vpn_settings">Android の VPN 設定を開く</string>
+    <string name="open_android_vpn_settings_summary">Android で常時接続 VPN を管理します。</string>
+    <string name="battery_optimization">バッテリーの最適化</string>
+    <string name="battery_background_restricted">バックグラウンドでの使用が制限されています。Android が Zotiera を停止することがあります。</string>
+    <string name="battery_optimization_off">バッテリーの最適化は無効です。</string>
+    <string name="battery_optimization_on">バッテリーの最適化は有効です。Android がバックグラウンド処理を制限することがあります。</string>
+    <string name="android_settings_unavailable">Android の設定を開けません。</string>
     <string name="moon_orbit_summary">moon 衛星に接続して初回接続を速くする</string>
     <string name="select_a_network">ネットワークを選択</string>
     <string name="color_mode">カラーモード</string>

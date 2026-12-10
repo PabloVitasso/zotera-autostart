@@ -53,6 +53,13 @@
     <string name="use_cell_data_summary">Allow ZeroTier to run on mobile data</string>
     <string name="disable_ipv6_summary">Skip IPv6 addresses and routes from networks</string>
     <string name="start_on_boot_summary">Reconnect after a reboot</string>
+    <string name="open_android_vpn_settings">Open Android VPN settings</string>
+    <string name="open_android_vpn_settings_summary">Manage Always-on VPN in Android.</string>
+    <string name="battery_optimization">Battery optimization</string>
+    <string name="battery_background_restricted">Background use restricted. Android may stop Zotiera.</string>
+    <string name="battery_optimization_off">Battery optimization off.</string>
+    <string name="battery_optimization_on">Battery optimization on. Android may limit background work.</string>
+    <string name="android_settings_unavailable">Android settings are unavailable.</string>
     <string name="moon_orbit_summary">Join a moon satellite to speed up first contact</string>
     <string name="select_a_network">Select a network</string>
     <string name="color_mode">Color mode</string>

@@ -53,6 +53,13 @@
     <string name="use_cell_data_summary">Permitir que ZeroTier funcione con datos móviles</string>
     <string name="disable_ipv6_summary">Omitir las direcciones y rutas IPv6 de las redes</string>
     <string name="start_on_boot_summary">Reconectar tras reiniciar</string>
+    <string name="open_android_vpn_settings">Abrir los ajustes de VPN de Android</string>
+    <string name="open_android_vpn_settings_summary">Gestiona la VPN siempre activa en Android.</string>
+    <string name="battery_optimization">Optimización de batería</string>
+    <string name="battery_background_restricted">Uso en segundo plano restringido. Android puede detener Zotiera.</string>
+    <string name="battery_optimization_off">Optimización de batería desactivada.</string>
+    <string name="battery_optimization_on">Optimización de batería activada. Android puede limitar el trabajo en segundo plano.</string>
+    <string name="android_settings_unavailable">Los ajustes de Android no están disponibles.</string>
     <string name="moon_orbit_summary">Unirse a un satélite moon para acelerar el primer contacto</string>
     <string name="select_a_network">Selecciona una red</string>
     <string name="color_mode">Modo de color</string>

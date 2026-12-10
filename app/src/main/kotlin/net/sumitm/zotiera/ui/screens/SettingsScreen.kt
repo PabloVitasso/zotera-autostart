@@ -1,5 +1,13 @@
 package net.sumitm.zotiera.ui.screens
 
+import android.app.ActivityManager
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +25,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import net.sumitm.zotiera.BuildConfig
 import net.sumitm.zotiera.R
 import net.sumitm.zotiera.ui.NodeViewModel
@@ -27,6 +37,7 @@ import net.sumitm.zotiera.ui.component.preference.PreferenceGroup
 import net.sumitm.zotiera.ui.component.preference.PreferenceSelect
 import net.sumitm.zotiera.ui.component.preference.PreferenceSwitch
 import net.sumitm.zotiera.ui.theme.ColorMode
+import net.sumitm.zotiera.ui.toast
 import net.sumitm.zotiera.util.AppLanguage
 import net.sumitm.zotiera.util.AppPrefs
 import net.sumitm.zotiera.util.Constants
@@ -84,6 +95,12 @@ fun SettingsScreen(
                         prefs.edit { putBoolean(Constants.PREF_GENERAL_START_ZEROTIER_ON_BOOT, it) }
                     },
                 )
+                PreferenceArrow(
+                    title = stringResource(R.string.open_android_vpn_settings),
+                    summary = stringResource(R.string.open_android_vpn_settings_summary),
+                    onClick = { openSystemSettings(context, Settings.ACTION_VPN_SETTINGS) },
+                )
+                BatteryOptimizationPreference(context)
                 PreferenceSwitch(
                     title = stringResource(R.string.hide_from_recents),
                     summary = stringResource(R.string.hide_from_recents_summary),
@@ -179,6 +196,52 @@ fun SettingsScreen(
     }
 }
 
+
+@Composable
+private fun BatteryOptimizationPreference(context: Context) {
+    var state by remember(context) { mutableStateOf(readBatteryState(context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        state = readBatteryState(context)
+    }
+    val summary = when (state) {
+        BatteryState.RESTRICTED -> R.string.battery_background_restricted
+        BatteryState.UNRESTRICTED -> R.string.battery_optimization_off
+        BatteryState.OPTIMIZED -> R.string.battery_optimization_on
+    }
+    PreferenceArrow(
+        title = stringResource(R.string.battery_optimization),
+        summary = stringResource(summary),
+        onClick = {
+            openSystemSettings(
+                context,
+                Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
+            )
+        },
+    )
+}
+
+private fun readBatteryState(context: Context): BatteryState = batteryState(
+    ignoring = context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName),
+    restricted = context.getSystemService(ActivityManager::class.java).isBackgroundRestricted,
+)
+
+private fun openSystemSettings(context: Context, action: String, fallback: Intent? = null) {
+    if (tryOpenSettings(context, Intent(action))) return
+    if (fallback != null && tryOpenSettings(context, fallback)) return
+    toast(context, R.string.android_settings_unavailable)
+}
+
+private fun tryOpenSettings(context: Context, intent: Intent): Boolean = try {
+    context.startActivity(intent)
+    true
+} catch (e: ActivityNotFoundException) {
+    Log.w("SettingsScreen", "No handler for ${intent.action}", e)
+    false
+} catch (e: SecurityException) {
+    Log.w("SettingsScreen", "Cannot open ${intent.action}", e)
+    false
+}
 
 /** 语言名用各自的写法，切到英文界面也不会把「简体中文」翻掉。 */
 private fun languageName(tag: String): String = when (tag) {
