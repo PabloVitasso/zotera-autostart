@@ -1,11 +1,13 @@
 package net.sumitm.zotiera.service
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
+import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -81,7 +83,7 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
 
     @Volatile
     private var node: Node? = null
-    private var notificationManager: NotificationManager? = null
+    private var foreground = false
     private var tunTapAdapter: TunTapAdapter? = null
     private var udpCom: UdpCom? = null
 
@@ -132,10 +134,14 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
             }
             ServiceCommands.ACTION_START_AT_BOOT, SERVICE_INTERFACE -> {
                 if (automaticStart?.isActive != true && node == null) {
+                    promoteToForeground()
                     automaticStart = serialScope.launch { startAutomatically() }
                 }
             }
-            else -> serialScope.launch { ownership.use { handleCommand(action, intent) } }
+            else -> {
+                if (action == ServiceCommands.ACTION_START) promoteToForeground()
+                serialScope.launch { ownership.use { handleCommand(action, intent) } }
+            }
         }
         return START_STICKY
     }
@@ -437,12 +443,16 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
             ZeroTierTileService.refreshTile(this)
             joinedNetworkIds.clear()
             tunnelFingerprint = ""
-            notificationManager?.cancel(ZT_NOTIFICATION_TAG)
+            getSystemService(NotificationManager::class.java).cancel(ZT_NOTIFICATION_TAG)
         }
     }
 
     override fun onDestroy() {
         stopZeroTier()
+        if (foreground) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foreground = false
+        }
         super.onDestroy()
     }
 
@@ -824,12 +834,44 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         return true
     }
 
-    private fun updateConnectedNotification(configs: Map<Long, VirtualNetworkConfig>) {
-        val manager = notificationManager
-            ?: (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).also {
-                notificationManager = it
+    private fun promoteToForeground() {
+        if (foreground) return
+        val notification = statusNotification(
+            getString(R.string.app_name),
+            getString(R.string.status_connecting),
+        )
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(ZT_NOTIFICATION_TAG, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(ZT_NOTIFICATION_TAG, notification)
             }
+            foreground = true
+            Log.i(TAG, "Foreground promotion allowed")
+        } catch (e: IllegalStateException) {
+            // Keep the existing startup path if Android denies promotion.
+            Log.e(TAG, "Foreground promotion denied", e)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Foreground promotion refused", e)
+        }
+    }
 
+    private fun updateConnectedNotification(configs: Map<Long, VirtualNetworkConfig>) {
+        val text = if (configs.size == 1) {
+            getString(
+                R.string.notification_text_connected,
+                java.lang.Long.toHexString(configs.keys.first()),
+            )
+        } else {
+            getString(R.string.notification_text_connected_multi, configs.size)
+        }
+        getSystemService(NotificationManager::class.java).notify(
+            ZT_NOTIFICATION_TAG,
+            statusNotification(getString(R.string.notification_title_connected), text),
+        )
+    }
+
+    private fun statusNotification(title: String, text: String): Notification {
         val channel = NotificationChannel(
             Constants.CHANNEL_ID,
             getString(R.string.channel_name),
@@ -837,7 +879,7 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         ).apply {
             description = getString(R.string.channel_description)
         }
-        manager.createNotificationChannel(channel)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
 
         val contentIntent = PendingIntent.getActivity(
             this,
@@ -849,24 +891,15 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
             ),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val text = if (configs.size == 1) {
-            getString(
-                R.string.notification_text_connected,
-                java.lang.Long.toHexString(configs.keys.first()),
-            )
-        } else {
-            getString(R.string.notification_text_connected_multi, configs.size)
-        }
-        val notification = NotificationCompat.Builder(this, Constants.CHANNEL_ID)
+        return NotificationCompat.Builder(this, Constants.CHANNEL_ID)
             .setPriority(1)
             .setOngoing(true)
             .setSmallIcon(R.drawable.ic_stat_zerotier)
-            .setContentTitle(getString(R.string.notification_title_connected))
+            .setContentTitle(title)
             .setContentText(text)
             .setColor(ContextCompat.getColor(applicationContext, R.color.zerotier_orange))
             .setContentIntent(contentIntent)
             .build()
-        manager.notify(ZT_NOTIFICATION_TAG, notification)
     }
 
     private fun addDNSServers(builder: Builder, network: Network) {
@@ -908,7 +941,6 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
     private companion object {
         const val TAG = "ZT1_Service"
         const val ZT_NOTIFICATION_TAG = 5919812
-        // Do not drop a config update and keep a tunnel with stale routes.
         val DISALLOWED_APPS = arrayOf("com.android.vending")
     }
 }
