@@ -23,10 +23,6 @@ set(ZT_JNI_SRC
     "${ZT_DIR}/java/jni/ZT_jnicache.cpp"
 )
 
-set(ZT_EXT_SRC
-    "${ZT_DIR}/ext/http-parser/http_parser.c"
-)
-
 set(ZT_OSDEP_SRC
     "${ZT_DIR}/osdep/OSUtils.cpp"
 )
@@ -34,7 +30,6 @@ set(ZT_OSDEP_SRC
 add_library(ZeroTierOneJNI SHARED
     ${ZT_NODE_SRC}
     ${ZT_JNI_SRC}
-    ${ZT_EXT_SRC}
     ${ZT_OSDEP_SRC}
 )
 
