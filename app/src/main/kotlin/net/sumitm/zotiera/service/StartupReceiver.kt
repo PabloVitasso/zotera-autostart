@@ -3,6 +3,7 @@ package net.sumitm.zotiera.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.VpnService
 import android.util.Log
 import net.sumitm.zotiera.util.AppPrefs
 import net.sumitm.zotiera.util.Constants
@@ -19,6 +20,11 @@ class StartupReceiver : BroadcastReceiver() {
             return
         }
         Log.i(TAG, "Preferences set to start ZeroTier on boot")
+        // Unlike Android Always-on, this boot path must prepare the VPN before Start.
+        if (VpnService.prepare(context) != null) {
+            Log.w(TAG, "VPN preparation unavailable; skipping Zotiera boot start")
+            return
+        }
         ServiceCommands.startAtBoot(context)
     }
 
