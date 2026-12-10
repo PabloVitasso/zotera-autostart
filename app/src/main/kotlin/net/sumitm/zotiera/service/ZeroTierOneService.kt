@@ -305,7 +305,8 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
                 }
             }
             if (!protect(svrSocket)) {
-                Log.e(TAG, "Error protecting UDP socket from feedback loop.")
+                stopZeroTier("Cannot protect the ZeroTier UDP socket")
+                return false
             }
 
             if (node == null) {
