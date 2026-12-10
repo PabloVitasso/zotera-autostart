@@ -80,6 +80,7 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         release {
+            manifestPlaceholders = [appLabel: 'zotera-autostart']
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -97,6 +98,13 @@ android {
     buildFeatures {
         buildConfig true
         compose true
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType('release')) { variant ->
+        // Keep fork releases installable alongside upstream Zotiera.
+        variant.applicationId.set('io.github.pablovitasso.zotera.autostart')
     }
 }
 

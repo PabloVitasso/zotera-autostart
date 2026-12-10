@@ -45,6 +45,8 @@ concurrency:
 
 jobs:
   prep:
+    # The fork publishes manually with its own signing key.
+    if: github.repository == '576576/zotiera'
     name: 准备构建参数
     runs-on: ubuntu-latest
     outputs:
