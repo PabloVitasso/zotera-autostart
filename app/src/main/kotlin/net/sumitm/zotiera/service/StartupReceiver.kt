@@ -11,6 +11,7 @@ import net.sumitm.zotiera.util.Constants
 class StartupReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
         Log.i(TAG, "Received: ${intent.action}")
         val prefs = AppPrefs.get(context)
         if (!prefs.getBoolean(Constants.PREF_GENERAL_START_ZEROTIER_ON_BOOT, false)) {
@@ -18,7 +19,7 @@ class StartupReceiver : BroadcastReceiver() {
             return
         }
         Log.i(TAG, "Preferences set to start ZeroTier on boot")
-        ServiceCommands.start(context)
+        ServiceCommands.startAtBoot(context)
     }
 
     private companion object {

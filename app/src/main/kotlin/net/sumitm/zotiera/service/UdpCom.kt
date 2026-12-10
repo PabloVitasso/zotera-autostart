@@ -1,7 +1,6 @@
 package net.sumitm.zotiera.service
 
 import android.util.Log
-import com.zerotier.sdk.Node
 import com.zerotier.sdk.PacketSender
 import com.zerotier.sdk.ResultCode
 import kotlinx.coroutines.currentCoroutineContext
@@ -17,12 +16,6 @@ class UdpCom(
     private val ztService: ZeroTierOneService,
     private val svrSocket: DatagramSocket?,
 ) : PacketSender {
-
-    private lateinit var node: Node
-
-    fun setNode(node: Node) {
-        this.node = node
-    }
 
     override fun onSendPacketRequested(
         networkId: Long,
@@ -65,13 +58,15 @@ class UdpCom(
                 val frame = ByteArray(packet.length)
                 System.arraycopy(packet.data, 0, frame, 0, packet.length)
                 DebugLog.d(TAG, "Got ${packet.length} Bytes From: ${packet.address}:${packet.port}")
-                val result = node.processWirePacket(
-                    System.currentTimeMillis(),
-                    -1,
-                    InetSocketAddress(packet.address, packet.port),
-                    frame,
-                    deadline,
-                )
+                val result = ztService.withNativeNode {
+                    it.processWirePacket(
+                        System.currentTimeMillis(),
+                        -1,
+                        InetSocketAddress(packet.address, packet.port),
+                        frame,
+                        deadline,
+                    )
+                } ?: break
                 if (result != ResultCode.RESULT_OK) {
                     Log.e(TAG, "processWirePacket returned: $result")
                     ztService.shutdown()

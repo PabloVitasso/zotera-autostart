@@ -34,7 +34,7 @@ internal fun TunTapAdapter.handleIPv4Packet(packetData: ByteArray) {
 
     val arpTable = arpTableFor(networkId)
     val isMulticast = if (isIPv4Multicast(destIP)) {
-        val result = node?.multicastSubscribe(networkId, TunTapAdapter.multicastAddressToMAC(destIP))
+        val result = subscribeMulticast(networkId, destIP)
         if (result != ResultCode.RESULT_OK) {
             Log.e(TunTapAdapter.TAG, "Error when calling multicastSubscribe: $result")
         }
@@ -124,7 +124,7 @@ internal fun TunTapAdapter.handleIPv6Packet(packetDataIn: ByteArray) {
 
     val ndpTable = ndpTableFor(networkId)
     if (isIPv6Multicast(destIP)) {
-        val result = node?.multicastSubscribe(networkId, TunTapAdapter.multicastAddressToMAC(destIP))
+        val result = subscribeMulticast(networkId, destIP)
         if (result != ResultCode.RESULT_OK) {
             Log.e(TunTapAdapter.TAG, "Error when calling multicastSubscribe: $result")
         }

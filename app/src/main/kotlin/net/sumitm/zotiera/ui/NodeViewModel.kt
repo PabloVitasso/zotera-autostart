@@ -19,6 +19,7 @@ import net.sumitm.zotiera.model.Network
 import net.sumitm.zotiera.model.NetworkConfig
 import net.sumitm.zotiera.service.ServiceCommands
 import net.sumitm.zotiera.state.NodeState
+import net.sumitm.zotiera.state.TunnelPhase
 import net.sumitm.zotiera.util.AppPrefs
 import net.sumitm.zotiera.util.Constants
 
@@ -28,8 +29,7 @@ data class NodeUiState(
     val online: Boolean = false,
     /** 核心版本（引擎自报） */
     val coreVersion: String = "",
-    /** VPN 隧道是否在跑 */
-    val tunnelRunning: Boolean = false,
+    val tunnelPhase: TunnelPhase = TunnelPhase.STOPPED,
     /** 已加入（成员资格）的网络 id；与隧道开关无关 */
     val joinedNetworkIds: Set<Long> = emptySet(),
     /** 全局：所有流量走 ZeroTier */
@@ -41,7 +41,10 @@ data class NodeUiState(
     val identityNodeId: String = "",
     /** 首次读库是否完成；没完成之前概览不画「没有网络」的红叉 */
     val loaded: Boolean = false,
-)
+) {
+    val tunnelRunning: Boolean get() = tunnelPhase == TunnelPhase.RUNNING
+    val tunnelRequested: Boolean get() = tunnelPhase != TunnelPhase.STOPPED
+}
 
 /**
  * 界面与零网络状态之间的唯一通道。
@@ -66,8 +69,8 @@ class NodeViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch {
-            NodeState.running.collect { running ->
-                _state.update { it.copy(tunnelRunning = running) }
+            NodeState.phase.collect { phase ->
+                _state.update { it.copy(tunnelPhase = phase) }
             }
         }
         viewModelScope.launch {
@@ -120,14 +123,11 @@ class NodeViewModel(app: Application) : AndroidViewModel(app) {
     /** 打开总开关：启动服务，服务会把数据库里所有「已加入」的网络一起 join。 */
     fun startTunnel() {
         ServiceCommands.start(getApplication())
-        // startService 是异步的，先把开关置为打开，等服务的实际状态回来再校正
-        _state.update { it.copy(tunnelRunning = true) }
         refresh()
     }
 
     fun stopTunnel() {
         ServiceCommands.stop(getApplication())
-        _state.update { it.copy(tunnelRunning = false, online = false, configs = emptyMap()) }
         refresh()
     }
 
@@ -149,17 +149,8 @@ class NodeViewModel(app: Application) : AndroidViewModel(app) {
                 network.lastActivated = joined
                 repository.updateNetwork(network)
             }
-            if (_state.value.tunnelRunning) {
-                if (joined) {
-                    ServiceCommands.join(getApplication(), network.networkId)
-                } else {
-                    ServiceCommands.leave(getApplication(), network.networkId)
-                }
-            }
+            syncMembershipIfRequested()
             reload()
-            if (_state.value.joinedNetworkIds.isEmpty() && _state.value.tunnelRunning) {
-                stopTunnel()
-            }
         }
     }
 
@@ -179,7 +170,7 @@ class NodeViewModel(app: Application) : AndroidViewModel(app) {
             if (wasJoined) {
                 InstanceStore(getApplication()).setActive(network.planetId, uid)
             }
-            if (_state.value.tunnelRunning) {
+            if (NodeState.phase.value != TunnelPhase.STOPPED) {
                 stopTunnel()
             }
             reload()
@@ -249,23 +240,22 @@ class NodeViewModel(app: Application) : AndroidViewModel(app) {
             repository.markIdentityUsed(networkId, identityUid)
             // 新网络直接是「已加入」，实例跟着它走
             InstanceStore(getApplication()).setActive(planetId, identityUid)
-            if (_state.value.tunnelRunning) {
-                ServiceCommands.join(getApplication(), networkId)
-            }
+            syncMembershipIfRequested()
             reload()
         }
     }
 
     fun deleteNetwork(network: Network) {
         viewModelScope.launch {
-            if (_state.value.tunnelRunning && network.lastActivated) {
-                ServiceCommands.leave(getApplication(), network.networkId)
-            }
             repository.deleteNetwork(network)
+            syncMembershipIfRequested()
             reload()
-            if (_state.value.joinedNetworkIds.isEmpty() && _state.value.tunnelRunning) {
-                stopTunnel()
-            }
+        }
+    }
+
+    private fun syncMembershipIfRequested() {
+        if (NodeState.phase.value != TunnelPhase.STOPPED) {
+            ServiceCommands.syncMembership(getApplication())
         }
     }
 }

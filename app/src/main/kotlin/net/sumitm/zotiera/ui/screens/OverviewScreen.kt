@@ -153,7 +153,7 @@ fun OverviewScreen(
                     state = state,
                     instance = activeInstance,
                     onOpen = onOpenDevice,
-                    onToggleTunnel = { toggleTunnel(!state.tunnelRunning) },
+                    onToggleTunnel = { toggleTunnel(!state.tunnelRequested) },
                 )
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -316,7 +316,7 @@ private fun DeviceCard(
     onToggleTunnel: () -> Unit,
 ) {
     val tone = statusToneOf(
-        tunnelRunning = state.tunnelRunning,
+        tunnelRunning = state.tunnelRequested,
         nodeOnline = state.online,
         statuses = state.joinedNetworkIds.map { state.configs[it]?.status },
     ).let { if (state.loaded) it else AppStatusTone.STOPPED }

@@ -6,7 +6,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
-import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -26,7 +25,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,13 +38,15 @@ import net.sumitm.zotiera.model.Network
 import net.sumitm.zotiera.model.type.DNSMode
 import net.sumitm.zotiera.state.NodeState
 import net.sumitm.zotiera.state.NodeStatusPayload
+import net.sumitm.zotiera.state.TunnelPhase
 import net.sumitm.zotiera.ui.MainActivity
 import net.sumitm.zotiera.util.AppPrefs
 import net.sumitm.zotiera.util.Constants
 import net.sumitm.zotiera.util.InetAddressUtils
 import net.sumitm.zotiera.util.NetworkInfoUtils
-import java.io.FileInputStream
-import java.io.FileOutputStream
+import net.sumitm.zotiera.util.StartupReadiness
+import net.sumitm.zotiera.util.awaitStartupConnection
+import net.sumitm.zotiera.util.startupReadiness
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -61,11 +64,11 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
     /** 当前实例的 planet 与身份，节点初始化时定下来，写节点 ID 时要用。 */
     private var instancePlanetId = 0L
     private var instanceIdentityUid = 0L
+    private var requestedIdentityUid = 0L
 
     private val virtualNetworkConfigMap = HashMap<Long, VirtualNetworkConfig>()
 
     private var disableIPv6 = false
-    private var startId = -1
     private val joinedNetworkIds: MutableSet<Long> =
         Collections.synchronizedSet(LinkedHashSet())
 
@@ -82,14 +85,17 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
     private var tunTapAdapter: TunTapAdapter? = null
     private var udpCom: UdpCom? = null
 
-    private var input: FileInputStream? = null
-    private var output: FileOutputStream? = null
     private var svrSocket: DatagramSocket? = null
-    private var vpnSocket: ParcelFileDescriptor? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var vpnJob: Job? = null
     private var udpJob: Job? = null
+
+    private val ownership = ServiceOwnership()
+    private val nativeCalls = NativeCallGate()
+
+    @Volatile
+    private var automaticStart: Job? = null
 
     /**
      * 数据库与隧道重建串行化：命令处理与 JNI 回调都投到这里，同一时刻只有一个协程碰库。
@@ -99,7 +105,7 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
     private val serialScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     /** JNI 回调必须同步返回，真正的处理丢进队列，保证与命令处理的先后顺序。 */
-    private val configUpdates = Channel<ConfigUpdate>(Channel.UNLIMITED)
+    private val configUpdates = Channel<ConfigUpdate>(MAX_PENDING_CONFIG_UPDATES)
 
     private data class ConfigUpdate(
         val networkId: Long,
@@ -109,7 +115,7 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
 
     init {
         serialScope.launch {
-            for (update in configUpdates) handleConfigUpdate(update)
+            for (update in configUpdates) ownership.use { handleConfigUpdate(update) }
         }
     }
 
@@ -117,48 +123,59 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "onStartCommand")
-        if (startId == 3) {
-            Log.i(TAG, "Authorizing VPN")
-            return START_NOT_STICKY
+        if (ownership.isStopping) return START_NOT_STICKY
+        val action = intent?.action ?: ServiceCommands.ACTION_START_AT_BOOT
+        when (action) {
+            ServiceCommands.ACTION_STOP -> {
+                stopZeroTier()
+                return START_NOT_STICKY
+            }
+            ServiceCommands.ACTION_START_AT_BOOT, SERVICE_INTERFACE -> {
+                if (automaticStart?.isActive != true && node == null) {
+                    automaticStart = serialScope.launch { startAutomatically() }
+                }
+            }
+            else -> serialScope.launch { ownership.use { handleCommand(action, intent) } }
         }
-        this.startId = startId
-        // 系统在进程被杀后重新拉起时 intent 为空，按「启动」处理，把隧道恢复起来
-        val action = intent?.action ?: ServiceCommands.ACTION_START
-
-        if (action == ServiceCommands.ACTION_STOP) {
-            stopZeroTier()
-            return START_NOT_STICKY
-        }
-
-        serialScope.launch { handleCommand(action, intent) }
         return START_STICKY
     }
 
-    /** 命令处理体：读库与建隧道都要等，统一在 [serialScope] 上跑。 */
+    private suspend fun startAutomatically() {
+        try {
+            awaitStartupConnection(NetworkInfoUtils.defaultNetworkChanges(this)) {
+                ownership.use { attemptAutomaticStart() } ?: true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "Automatic startup failed", e)
+            stopZeroTier()
+        }
+    }
+
+    private suspend fun attemptAutomaticStart(): Boolean {
+        if (NodeState.phase.value == TunnelPhase.STOPPED) setTunnelPhase(TunnelPhase.STARTING)
+        if (!hasStartupMembership()) return true
+        currentCoroutineContext().ensureActive()
+        if (getStartupReadiness(excludeVpn = true) != StartupReadiness.READY) {
+            if (NodeState.phase.value != TunnelPhase.WAITING_FOR_NETWORK) {
+                Log.i(TAG, "Waiting for a network for automatic startup")
+                setTunnelPhase(TunnelPhase.WAITING_FOR_NETWORK)
+            }
+            return false
+        }
+        startAndSyncMembership()
+        return true
+    }
+
     private suspend fun handleCommand(action: String, intent: Intent?) {
-        val requested = when (action) {
-            ServiceCommands.ACTION_JOIN -> {
-                val id = intent?.getLongExtra(ServiceCommands.EXTRA_NETWORK_ID, 0L) ?: 0L
-                if (id == 0L) emptySet() else setOf(id)
+        when (action) {
+            ServiceCommands.ACTION_START -> {
+                if (automaticStart?.isActive != true || node != null) startManually()
             }
 
-            ServiceCommands.ACTION_START -> lastActivatedNetworkIds()
-
-            // 其余命令不参与「加入哪些网络」，节点没起来时直接忽略
-            else -> emptySet()
-        }
-
-        if (action == ServiceCommands.ACTION_START || action == ServiceCommands.ACTION_JOIN) {
-            // 起不来时 startNode 内部已经 abortStart()，这里直接收手
-            if (!startNode(requested)) return
-            joinedNetworkIds.addAll(requested)
-            requested.forEach { joinNetwork(it) }
-        }
-
-        when (action) {
-            ServiceCommands.ACTION_LEAVE -> {
-                val id = intent?.getLongExtra(ServiceCommands.EXTRA_NETWORK_ID, 0L) ?: 0L
-                if (id != 0L) leaveNetwork(id)
+            ServiceCommands.ACTION_SYNC_MEMBERSHIP -> {
+                if (node == null) hasStartupMembership() else syncMembership()
             }
 
             ServiceCommands.ACTION_RECONFIGURE -> {
@@ -181,6 +198,78 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         }
     }
 
+    private suspend fun startManually() {
+        if (NodeState.phase.value == TunnelPhase.STOPPED) setTunnelPhase(TunnelPhase.STARTING)
+        if (!hasStartupMembership()) return
+        val error = when (getStartupReadiness(excludeVpn = false)) {
+            StartupReadiness.READY -> {
+                startAndSyncMembership()
+                return
+            }
+            StartupReadiness.NO_NETWORK -> R.string.toast_no_network
+            StartupReadiness.CELLULAR_DISABLED -> R.string.toast_mobile_data
+        }
+        val duration = if (error == R.string.toast_mobile_data) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+        showToast(error, duration)
+        stopZeroTier()
+    }
+
+    private fun getStartupReadiness(excludeVpn: Boolean): StartupReadiness = startupReadiness(
+        NetworkInfoUtils.getCurrentConnection(this, excludeVpn),
+        prefs().getBoolean(Constants.PREF_NETWORK_USE_CELLULAR_DATA, true),
+    )
+
+    private suspend fun hasStartupMembership(): Boolean {
+        if (lastActivatedNetworkIds().isNotEmpty()) return true
+        stopZeroTier("No network to join")
+        return false
+    }
+
+    private suspend fun startAndSyncMembership() {
+        if (ownership.isStopping) return
+        if (NodeState.phase.value != TunnelPhase.RUNNING) setTunnelPhase(TunnelPhase.STARTING)
+        if (!startNode()) return
+        currentCoroutineContext().ensureActive()
+        if (ownership.isStopping) return
+        if (!syncMembership()) return
+        if (!ownership.isStopping) setTunnelPhase(TunnelPhase.RUNNING)
+    }
+
+    private suspend fun syncMembership(): Boolean {
+        val hasSelection = reconcileSavedMembership(
+            readSaved = ::readMembershipForActiveInstance,
+            joined = getJoinedNetworkIds().toSet(),
+            join = ::joinNetwork,
+            leave = ::leaveNetwork,
+        )
+        if (!hasSelection) {
+            stopZeroTier("No network to join")
+            return false
+        }
+        if (joinedNetworkIds.isEmpty()) {
+            stopZeroTier("No selected network could be joined")
+            return false
+        }
+        return true
+    }
+
+    private suspend fun readMembershipForActiveInstance(): Set<Long> {
+        val selected = repository().lastActivatedNetworks()
+        for (network in selected) {
+            val sameIdentity = network.identityUid == instanceIdentityUid || network.identityUid == requestedIdentityUid
+            if (network.planetId != instancePlanetId || !sameIdentity) {
+                stopZeroTier("Selected networks changed to another ZeroTier instance")
+                return emptySet()
+            }
+        }
+        return selected.map { it.networkId }.toSet()
+    }
+
+    private fun setTunnelPhase(phase: TunnelPhase) {
+        NodeState.setPhase(phase)
+        ZeroTierTileService.refreshTile(this)
+    }
+
     private fun prefs() = AppPrefs.get(this)
 
     /** 起节点已经不在主线程了，Toast 要自己切回去。 */
@@ -195,38 +284,11 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
 
     /**
      * 起节点：本地 UDP socket、Node、UDP 收包与后台任务循环。
-     *
-     * 已经起过就直接复用；[requested] 只用于判断「有没有网络可加」。
      */
-    private suspend fun startNode(requested: Set<Long>): Boolean {
-        NodeState.setRunning(true)
-        ZeroTierTileService.refreshTile(this)
-
-        if (requested.isEmpty() && joinedNetworkIds.isEmpty()) {
-            Log.e(TAG, "No network to join")
-            abortStart()
-            return false
-        }
-
+    private suspend fun startNode(): Boolean {
         val preferences = prefs()
-        val useCellularData = preferences.getBoolean(Constants.PREF_NETWORK_USE_CELLULAR_DATA, true)
         disableIPv6 = preferences.getBoolean(Constants.PREF_NETWORK_DISABLE_IPV6, false)
         routeAllTraffic = preferences.getBoolean(Constants.PREF_ROUTE_ALL_TRAFFIC, false)
-        when (NetworkInfoUtils.getNetworkInfoCurrentConnection(this)) {
-            NetworkInfoUtils.CurrentConnection.CONNECTION_NONE -> {
-                showToast(R.string.toast_no_network, Toast.LENGTH_SHORT)
-                abortStart()
-                return false
-            }
-
-            NetworkInfoUtils.CurrentConnection.CONNECTION_MOBILE -> if (!useCellularData) {
-                showToast(R.string.toast_mobile_data, Toast.LENGTH_LONG)
-                abortStart()
-                return false
-            }
-
-            else -> Unit
-        }
 
         try {
             if (svrSocket == null) {
@@ -248,7 +310,8 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
 
                 val store = InstanceStore(this)
                 instancePlanetId = store.activePlanetId
-                instanceIdentityUid = store.activeIdentityUid
+                requestedIdentityUid = store.activeIdentityUid
+                instanceIdentityUid = requestedIdentityUid
                 // 没有身份（或记的那个已经不存在）时回落到默认身份
                 if (repository().identity(instanceIdentityUid) == null) {
                     val uid = repository().ensureDefaultIdentity()
@@ -269,7 +332,7 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
                 val result = newNode.init(data, data, udp, this, adapter, this, null)
                 if (result != ResultCode.RESULT_OK) {
                     Log.e(TAG, "Error starting ZT1 Node: $result")
-                    abortStart()
+                    stopZeroTier()
                     return false
                 }
                 Log.d(TAG, "ZeroTierOne Node Initialized")
@@ -280,17 +343,17 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
                 repository().setNodeId(instanceIdentityUid, address)
                 store.syncUp(instancePlanetId, instanceIdentityUid)
 
-                udp.setNode(newNode)
-                adapter.setNode(newNode)
-                NodeState.peersProvider = { node?.peers()?.toList().orEmpty() }
+                NodeState.peersProvider = { withNativeNode { it.peers()?.toList().orEmpty() }.orEmpty() }
 
                 udpJob = scope.launch { udp.receiveLoop() }
             }
 
             startVpnLoop()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, e.toString(), e)
-            abortStart()
+            stopZeroTier()
             return false
         }
         return true
@@ -305,12 +368,11 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
             Log.d(TAG, "ZeroTierOne Service Started")
             while (isActive) {
                 try {
-                    val current = node ?: break
                     val deadline = nextBackgroundTaskDeadline
                     val now = System.currentTimeMillis()
                     if (deadline <= now) {
                         val newDeadline = longArrayOf(0)
-                        val result = current.processBackgroundTasks(now, newDeadline)
+                        val result = withNativeNode { it.processBackgroundTasks(now, newDeadline) } ?: break
                         nextBackgroundTaskDeadline = newDeadline[0]
                         if (result != ResultCode.RESULT_OK) {
                             Log.e(TAG, "Error on processBackgroundTasks: $result")
@@ -330,83 +392,74 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         }
     }
 
-    /** 启动条件不满足：把开关与磁贴退回未连接，再停掉自己。 */
-    private fun abortStart() {
-        NodeState.setRunning(false)
-        ZeroTierTileService.refreshTile(this)
-        stopSelf(startId)
+    private fun stopZeroTier(reason: String? = null) {
+        if (!ownership.beginStop()) return
+        nativeCalls.stopAccepting()
+        if (reason != null) Log.e(TAG, reason)
+        automaticStart?.cancel()
+        serialScope.launch {
+            try {
+                ownership.release { releaseResources() }
+            } catch (e: Exception) {
+                Log.e(TAG, "Cannot release ZeroTier resources", e)
+            } finally {
+                configUpdates.cancel()
+                scope.cancel()
+                stopSelf()
+                serialScope.cancel()
+            }
+        }
     }
 
-    fun stopZeroTier() {
-        NodeState.clear()
-        ZeroTierTileService.refreshTile(this)
-        joinedNetworkIds.clear()
-        tunnelFingerprint = ""
+    private suspend fun releaseResources() {
         svrSocket?.close()
         svrSocket = null
         udpJob?.cancel()
         udpJob = null
-        tunTapAdapter?.let { adapter ->
-            if (adapter.isRunning()) {
-                adapter.interrupt()
-            }
-        }
-        tunTapAdapter = null
         vpnJob?.cancel()
         vpnJob = null
-        closeVpnSocket()
-        node?.let {
-            it.close()
-            node = null
+        try {
+            tunTapAdapter?.close()
+        } finally {
+            tunTapAdapter = null
+            closeNativeNode()
         }
-        notificationManager?.cancel(ZT_NOTIFICATION_TAG)
-        if (!stopSelfResult(startId)) {
-            Log.e(TAG, "stopSelfResult() failed!")
+    }
+
+    private fun closeNativeNode() {
+        try {
+            nativeCalls.drainAndClose {
+                node?.close()
+                node = null
+            }
+        } finally {
+            NodeState.clear()
+            ZeroTierTileService.refreshTile(this)
+            joinedNetworkIds.clear()
+            tunnelFingerprint = ""
+            notificationManager?.cancel(ZT_NOTIFICATION_TAG)
         }
     }
 
     override fun onDestroy() {
-        try {
-            stopZeroTier()
-            closeVpnSocket()
-            stopSelf(startId)
-        } catch (e: Exception) {
-            Log.e(TAG, e.toString(), e)
-        } finally {
-            scope.cancel()
-            serialScope.cancel()
-            super.onDestroy()
-        }
+        stopZeroTier()
+        super.onDestroy()
     }
 
     override fun onRevoke() {
+        // stopZeroTier stops the service after the resource owner finishes teardown.
         stopZeroTier()
-        closeVpnSocket()
-        stopSelf(startId)
-        super.onRevoke()
-    }
-
-    private fun closeVpnSocket() {
-        vpnSocket?.let {
-            runCatching { it.close() }.onFailure { e -> Log.e(TAG, "Error closing VPN socket: $e", e) }
-        }
-        vpnSocket = null
-        runCatching { input?.close() }
-        runCatching { output?.close() }
-        input = null
-        output = null
     }
 
     fun shutdown() {
         stopZeroTier()
-        closeVpnSocket()
-        stopSelf(startId)
     }
 
     // ---- 网络 ----
 
     /** 加入 ZT 网络。 */
-    fun joinNetwork(networkId: Long) {
+    private fun joinNetwork(networkId: Long) {
+        if (ownership.isStopping) return
         val current = node
         if (current == null) {
             Log.e(TAG, "Can't join network if ZeroTier isn't running")
@@ -422,7 +475,8 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
     }
 
     /** 离开 ZT 网络。 */
-    suspend fun leaveNetwork(networkId: Long) {
+    private suspend fun leaveNetwork(networkId: Long) {
+        if (ownership.isStopping) return
         val current = node
         if (current == null) {
             Log.e(TAG, "Can't leave network if ZeroTier isn't running")
@@ -497,12 +551,13 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         nextBackgroundTaskDeadline = deadline
     }
 
+    internal fun <T> withNativeNode(block: (Node) -> T): T? =
+        nativeCalls.use { node?.let(block) }
+
     private fun publishStatus() {
-        val current = node ?: return
-        if (!current.isInited) {
-            return
+        withNativeNode { current ->
+            if (current.isInited) NodeState.setStatus(NodeStatusPayload(current.status(), current.version))
         }
-        NodeState.setStatus(NodeStatusPayload(current.status(), current.version))
     }
 
     private fun repository() = (application as ZotieraApplication).repository
@@ -526,7 +581,9 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         operation: VirtualNetworkConfigOperation,
         config: VirtualNetworkConfig,
     ): Int {
-        configUpdates.trySend(ConfigUpdate(networkId, operation, config))
+        if (!ownership.isStopping && configUpdates.trySend(ConfigUpdate(networkId, operation, config)).isFailure) {
+            stopZeroTier("Network configuration queue full")
+        }
         return 0
     }
 
@@ -580,17 +637,6 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
 
     // ---- 隧道 ----
 
-    /** 拆掉当前隧道：TUN 线程、VPN socket 与路由表。 */
-    private fun teardownTunnel() {
-        tunTapAdapter?.let { adapter ->
-            if (adapter.isRunning()) {
-                adapter.interrupt()
-            }
-            adapter.clearRouteMap()
-        }
-        closeVpnSocket()
-    }
-
     /**
      * 配置指纹：地址、路由、DNS、MTU 任何一个变化才重建隧道。
      *
@@ -638,8 +684,8 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
 
         if (configs.values.none { it.assignedAddresses.isNotEmpty() }) {
             // 全部网络都还没分配地址（未授权或还在配置中），先不建隧道
-            if (vpnSocket != null) {
-                teardownTunnel()
+            if (adapter.hasTunnel()) {
+                adapter.detachTunnel()
                 tunnelFingerprint = ""
             }
             Log.w(TAG, "No assigned address yet, skip VPN setup")
@@ -647,11 +693,11 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
         }
 
         val fingerprint = tunnelFingerprint(configs)
-        if (fingerprint == tunnelFingerprint && vpnSocket != null) {
+        if (fingerprint == tunnelFingerprint && adapter.hasTunnel()) {
             return false
         }
 
-        teardownTunnel()
+        adapter.detachTunnel()
 
         Log.i(TAG, "Configuring VpnService.Builder for ${configs.size} network(s)")
         val builder = Builder()
@@ -763,14 +809,14 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
             return false
         }
 
-        vpnSocket = socket
-        val fileInput = FileInputStream(socket.fileDescriptor)
-        val fileOutput = FileOutputStream(socket.fileDescriptor)
-        input = fileInput
-        output = fileOutput
-        adapter.setVpnSocket(socket)
-        adapter.setFileStreams(fileInput, fileOutput)
-        adapter.startThreads()
+        try {
+            adapter.attachTunnel(socket)
+        } catch (e: RuntimeException) {
+            runCatching { socket.close() }.onFailure { e.addSuppressed(it) }
+            Log.e(TAG, "Cannot attach TUN interface", e)
+            stopZeroTier()
+            return false
+        }
         tunnelFingerprint = fingerprint
 
         updateConnectedNotification(configs)
@@ -862,6 +908,8 @@ class ZeroTierOneService : VpnService(), EventListener, VirtualNetworkConfigList
     private companion object {
         const val TAG = "ZT1_Service"
         const val ZT_NOTIFICATION_TAG = 5919812
+        // Do not drop a config update and keep a tunnel with stale routes.
+        const val MAX_PENDING_CONFIG_UPDATES = 128
         val DISALLOWED_APPS = arrayOf("com.android.vending")
     }
 }

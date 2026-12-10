@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.stateIn
 /** 节点状态快照：`NodeStatus` 与核心版本总是一起取，分开存会出现半新半旧。 */
 data class NodeStatusPayload(val status: NodeStatus, val version: Version)
 
+enum class TunnelPhase { STOPPED, STARTING, WAITING_FOR_NETWORK, RUNNING }
+
 /**
  * 服务对外暴露的状态：服务写，界面读。
  *
@@ -26,8 +28,8 @@ data class NodeStatusPayload(val status: NodeStatus, val version: Version)
 object NodeState {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _running = MutableStateFlow(false)
-    val running: StateFlow<Boolean> = _running.asStateFlow()
+    private val _phase = MutableStateFlow(TunnelPhase.STOPPED)
+    val phase: StateFlow<TunnelPhase> = _phase.asStateFlow()
 
     private val _status = MutableStateFlow<NodeStatusPayload?>(null)
     val status: StateFlow<NodeStatusPayload?> = _status.asStateFlow()
@@ -47,8 +49,8 @@ object NodeState {
         }
     }.stateIn(scope, SharingStarted.WhileSubscribed(2000), emptyList())
 
-    fun setRunning(value: Boolean) {
-        _running.value = value
+    fun setPhase(value: TunnelPhase) {
+        _phase.value = value
     }
 
     fun setStatus(payload: NodeStatusPayload?) {
@@ -69,7 +71,7 @@ object NodeState {
 
     /** 隧道停掉：状态、配置、Peer 一起清干净，免得界面留着上一轮的残影。 */
     fun clear() {
-        _running.value = false
+        _phase.value = TunnelPhase.STOPPED
         _status.value = null
         _configs.value = emptyMap()
         peersProvider = null

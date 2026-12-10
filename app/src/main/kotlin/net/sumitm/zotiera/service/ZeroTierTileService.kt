@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.sumitm.zotiera.R
 import net.sumitm.zotiera.state.NodeState
+import net.sumitm.zotiera.state.TunnelPhase
 import net.sumitm.zotiera.ZotieraApplication
 import net.sumitm.zotiera.ui.MainActivity
 import net.sumitm.zotiera.ui.toast
@@ -51,7 +52,7 @@ class ZeroTierTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        if (NodeState.running.value) {
+        if (NodeState.phase.value != TunnelPhase.STOPPED) {
             stopTunnel()
             updateTile()
         } else {
@@ -102,10 +103,14 @@ class ZeroTierTileService : TileService() {
 
     private fun updateTile() {
         val tile = qsTile ?: return
-        val running = NodeState.running.value
-        tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val phase = NodeState.phase.value
+        tile.state = if (phase == TunnelPhase.STOPPED) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
         tile.label = getString(R.string.app_name)
-        tile.subtitle = getString(if (running) R.string.tile_on else R.string.tile_off)
+        tile.subtitle = getString(when (phase) {
+            TunnelPhase.STOPPED -> R.string.tile_off
+            TunnelPhase.STARTING, TunnelPhase.WAITING_FOR_NETWORK -> R.string.status_connecting
+            TunnelPhase.RUNNING -> R.string.tile_on
+        })
         tile.updateTile()
     }
 

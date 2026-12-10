@@ -2,19 +2,15 @@ package net.sumitm.zotiera.service
 
 import android.os.ParcelFileDescriptor
 import android.util.Log
-import com.zerotier.sdk.Node
 import com.zerotier.sdk.ResultCode
 import com.zerotier.sdk.VirtualNetworkFrameListener
 import com.zerotier.sdk.util.StringUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import net.sumitm.zotiera.util.DebugLog
 import net.sumitm.zotiera.util.IPPacketUtils
 import net.sumitm.zotiera.util.InetAddressUtils
@@ -30,18 +26,21 @@ import java.util.HashMap
 class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetworkFrameListener {
 
     internal val routeMap = HashMap<Route, Long>()
-    internal var node: Node? = null
 
-    private var input: FileInputStream? = null
-    private var output: FileOutputStream? = null
-    private var vpnSocket: ParcelFileDescriptor? = null
+    private data class TunStreams(
+        val socket: ParcelFileDescriptor,
+        val input: FileInputStream,
+        val output: FileOutputStream,
+    )
+
+    @Volatile
+    private var tunnel: TunStreams? = null
 
     // ARP / NDP 按网络隔离：不同网络的 MAC 空间互不相干
     private val arpTables = HashMap<Long, ARPTable>()
     private val ndpTables = HashMap<Long, NDPTable>()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var receiveJob: Job? = null
+    private val reader = TunReceiveLoop(CoroutineScope(SupervisorJob() + Dispatchers.IO))
 
     internal fun arpTableFor(networkId: Long): ARPTable = synchronized(this) {
         arpTables.getOrPut(networkId) { ARPTable() }
@@ -49,13 +48,6 @@ class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetwork
 
     internal fun ndpTableFor(networkId: Long): NDPTable = synchronized(this) {
         ndpTables.getOrPut(networkId) { NDPTable() }
-    }
-
-    private fun clearTables() {
-        synchronized(this) {
-            arpTables.clear()
-            ndpTables.clear()
-        }
     }
 
     private fun stopTables() {
@@ -86,81 +78,82 @@ class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetwork
         return 0
     }
 
-    fun setNode(node: Node) {
-        this.node = node
-        // 组播订阅在 rebuildTunnel 里按地址做；此处节点尚未 join 网络，订阅必然失败
-    }
+    fun hasTunnel(): Boolean = tunnel != null
 
-    fun setVpnSocket(vpnSocket: ParcelFileDescriptor) {
-        this.vpnSocket = vpnSocket
-    }
-
-    fun setFileStreams(input: FileInputStream, output: FileOutputStream) {
-        this.input = input
-        this.output = output
+    fun attachTunnel(socket: ParcelFileDescriptor) {
+        check(tunnel == null)
+        val streams = TunStreams(socket, FileInputStream(socket.fileDescriptor), FileOutputStream(socket.fileDescriptor))
+        tunnel = streams
+        startReader(streams.input)
     }
 
     fun addRouteAndNetwork(route: Route, networkId: Long) {
         synchronized(routeMap) { routeMap[route] = networkId }
     }
 
-    fun clearRouteMap() {
+    private fun clearTunnelState() {
         synchronized(routeMap) { routeMap.clear() }
-        clearTables()
+        stopTables()
     }
 
-    /** 读 TUN 的协程：把包按 IP 版本分给 [TunTapPackets]。 */
-    fun startThreads() {
-        if (receiveJob?.isActive == true) {
-            return
-        }
-        receiveJob = scope.launch {
-            Log.d(TAG, "TUN Receive Thread Started")
+    private fun startReader(source: FileInputStream) {
+        reader.start {
+            Log.d(TAG, "TUN reader started")
             val buffer = ByteArray(32767)
-            while (isActive) {
-                try {
-                    val source = input
-                    if (source == null) {
+            try {
+                while (isActive) {
+                    val readCount = source.read(buffer)
+                    if (readCount < 0) {
+                        if (isActive) {
+                            Log.e(TAG, "TUN closed while attached")
+                            ztService.shutdown()
+                        }
+                        break
+                    }
+                    if (readCount == 0) {
                         delay(10)
                         continue
                     }
-                    val readCount = source.read(buffer)
-                    if (readCount < 0) {
-                        // 流被关掉了（隧道拆除），收尾退出
-                        break
+                    val packet = buffer.copyOf(readCount)
+                    when (IPPacketUtils.getIPVersion(packet).toInt()) {
+                        4 -> handleIPv4Packet(packet)
+                        6 -> handleIPv6Packet(packet)
+                        else -> Log.e(TAG, "Unknown IP version")
                     }
-                    if (readCount > 0) {
-                        DebugLog.d(TAG, "Sending packet to ZeroTier. $readCount bytes.")
-                        val readData = buffer.copyOf(readCount)
-                        when (IPPacketUtils.getIPVersion(readData).toInt()) {
-                            4 -> handleIPv4Packet(readData)
-                            6 -> handleIPv6Packet(readData)
-                            else -> Log.e(TAG, "Unknown IP version")
-                        }
-                    } else {
-                        delay(10)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: IOException) {
-                    Log.e(TAG, "Error in TUN Receive: ${e.message}", e)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                if (isActive) {
+                    Log.e(TAG, "TUN read failed", e)
+                    ztService.shutdown()
+                }
+            } finally {
+                Log.d(TAG, "TUN reader ended")
             }
-            Log.d(TAG, "TUN Receive Thread ended")
-            stopTables()
         }
     }
 
-    /** 拆隧道：关流让读协程退出，再把表停掉。 */
-    fun interrupt() {
-        runCatching { input?.close() }.onFailure { Log.e(TAG, "Error stopping in/out: ${it.message}", it) }
-        runCatching { output?.close() }.onFailure { Log.e(TAG, "Error stopping in/out: ${it.message}", it) }
-        receiveJob?.cancel()
-        receiveJob = null
-        scope.cancel()
+    suspend fun detachTunnel() {
+        reader.stop(::closeStreams)
+        clearTunnelState()
     }
 
-    fun isRunning(): Boolean = receiveJob?.isActive == true
+    suspend fun close() {
+        try {
+            reader.close(::closeStreams)
+        } finally {
+            clearTunnelState()
+        }
+    }
+
+    private fun closeStreams() {
+        val streams = tunnel ?: return
+        tunnel = null
+        for (resource in listOf(streams.socket, streams.input, streams.output)) {
+            runCatching { resource.close() }.onFailure { Log.e(TAG, "Cannot close TUN resource", it) }
+        }
+    }
 
     internal fun isIPv4Multicast(address: InetAddress): Boolean =
         (address.address[0].toInt() and 0xF0) == 224
@@ -186,16 +179,21 @@ class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetwork
         etherType: Int,
         data: ByteArray,
         deadline: LongArray,
-    ): ResultCode? = node?.processVirtualNetworkFrame(
-        System.currentTimeMillis(),
-        networkId,
-        srcMac,
-        destMac,
-        etherType,
-        0,
-        data,
-        deadline,
-    )
+    ): ResultCode? = ztService.withNativeNode {
+        it.processVirtualNetworkFrame(
+            System.currentTimeMillis(),
+            networkId,
+            srcMac,
+            destMac,
+            etherType,
+            0,
+            data,
+            deadline,
+        )
+    }
+
+    internal fun subscribeMulticast(networkId: Long, address: InetAddress): ResultCode? =
+        ztService.withNativeNode { it.multicastSubscribe(networkId, multicastAddressToMAC(address)) }
 
     /**
      * 响应并处理 ZT 网络发送至本节点的以太网帧。
@@ -216,18 +214,11 @@ class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetwork
                 " Ether type: ${StringUtils.etherTypeToString(etherType)}" +
                 " VLAN ID: $vlanId Frame Length: ${frameData.size}",
         )
-        if (vpnSocket == null) {
-            Log.e(TAG, "vpnSocket is null!")
-            return
-        }
-        if (input == null || output == null) {
-            Log.e(TAG, "no in/out streams")
-            return
-        }
+        val output = tunnel?.output ?: return
         when (etherType.toInt()) {
             ARP_PACKET -> handleArpFrame(networkId, srcMac, frameData)
-            IPV4_PACKET -> handleIpv4Frame(networkId, srcMac, frameData)
-            IPV6_PACKET -> handleIpv6Frame(networkId, srcMac, frameData)
+            IPV4_PACKET -> handleIpv4Frame(networkId, srcMac, frameData, output)
+            IPV6_PACKET -> handleIpv6Frame(networkId, srcMac, frameData, output)
             else -> if (frameData.size >= 14) {
                 Log.d(TAG, "Unknown Packet Type Received: 0x${"%02X%02X".format(frameData[12], frameData[13])}")
             } else {
@@ -243,7 +234,7 @@ class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetwork
         if (arpReply.destMac == 0L || arpReply.destAddress == null) {
             return
         }
-        val networkConfig = node?.networkConfig(networkId) ?: return
+        val networkConfig = nodeConfig(networkId) ?: return
         val localV4Address = networkConfig.assignedAddresses
             .map { it.address }
             .firstOrNull { it is Inet4Address }
@@ -264,12 +255,12 @@ class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetwork
         ztService.setNextBackgroundTaskDeadline(deadline[0])
     }
 
-    private fun handleIpv4Frame(networkId: Long, srcMac: Long, frameData: ByteArray) {
+    private fun handleIpv4Frame(networkId: Long, srcMac: Long, frameData: ByteArray, output: FileOutputStream) {
         DebugLog.d(TAG, "Got IPv4 packet. Length: ${frameData.size} Bytes")
         try {
             IPPacketUtils.getSourceIP(frameData)?.let { sourceIP ->
                 if (isIPv4Multicast(sourceIP)) {
-                    val result = node?.multicastSubscribe(networkId, multicastAddressToMAC(sourceIP))
+                    val result = subscribeMulticast(networkId, sourceIP)
                     if (result != ResultCode.RESULT_OK) {
                         Log.e(TAG, "Error when calling multicastSubscribe: $result")
                     }
@@ -277,18 +268,18 @@ class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetwork
                     arpTableFor(networkId).setAddress(sourceIP, srcMac)
                 }
             }
-            output?.write(frameData)
+            output.write(frameData)
         } catch (e: Exception) {
             Log.e(TAG, "Error writing data to vpn socket: ${e.message}", e)
         }
     }
 
-    private fun handleIpv6Frame(networkId: Long, srcMac: Long, frameData: ByteArray) {
+    private fun handleIpv6Frame(networkId: Long, srcMac: Long, frameData: ByteArray, output: FileOutputStream) {
         DebugLog.d(TAG, "Got IPv6 packet. Length: ${frameData.size} Bytes")
         try {
             IPPacketUtils.getSourceIP(frameData)?.let { sourceIP ->
                 if (isIPv6Multicast(sourceIP)) {
-                    val result = node?.multicastSubscribe(networkId, multicastAddressToMAC(sourceIP))
+                    val result = subscribeMulticast(networkId, sourceIP)
                     if (result != ResultCode.RESULT_OK) {
                         Log.e(TAG, "Error when calling multicastSubscribe: $result")
                     }
@@ -296,15 +287,15 @@ class TunTapAdapter(internal val ztService: ZeroTierOneService) : VirtualNetwork
                     ndpTableFor(networkId).setAddress(sourceIP, srcMac)
                 }
             }
-            output?.write(frameData)
+            output.write(frameData)
         } catch (e: Exception) {
             Log.e(TAG, "Error writing data to vpn socket: ${e.message}", e)
         }
     }
 
-    internal fun outputStream(): FileOutputStream? = output
+    internal fun outputStream(): FileOutputStream? = tunnel?.output
 
-    internal fun nodeConfig(networkId: Long) = node?.networkConfig(networkId)
+    internal fun nodeConfig(networkId: Long) = ztService.withNativeNode { it.networkConfig(networkId) }
 
     companion object {
         const val TAG = "TunTapAdapter"
